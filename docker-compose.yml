@@ -1,0 +1,70 @@
+# One command starts everything, in order:   docker compose up -d --build
+#   db  ->  redis  ->  migrate (runs once: migrations + idempotent reference seeds, then exits)  ->  api
+# Secrets come from the environment or a `.env` file next to this file (never committed):
+#   POSTGRES_PASSWORD=...        JWT_SECRET_KEY=... (>= 32 random characters)
+# NOTE: Postgres applies POSTGRES_PASSWORD only when its volume is first created. Keep the same value afterwards
+#       (or run `docker compose down -v` to wipe the data volume and start over).
+x-api-env: &api_env
+  APP_ENV: ${APP_ENV:-development}
+  DEBUG: ${DEBUG:-false}
+  DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-marabu}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-tamil_marabu}
+  JWT_SECRET_KEY: ${JWT_SECRET_KEY:?set JWT_SECRET_KEY (>= 32 random characters)}
+  CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://localhost:3001}
+  REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+  LOG_FORMAT: ${LOG_FORMAT:-json}
+
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-marabu}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in your environment or .env}
+      POSTGRES_DB: ${POSTGRES_DB:-tamil_marabu}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # No `ports:` -> PostgreSQL is reachable only inside the compose network.
+    # Shell access:  docker compose exec db psql -U marabu tamil_marabu
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  migrate:
+    build: .
+    environment: *api_env
+    # Controlled one-shot step: runs once per `up`, never from the API workers.
+    command: ["sh", "-c", "python -m scripts.run_migrations && python -m seeds.seed"]
+    depends_on:
+      db: { condition: service_healthy }
+    restart: "no"
+
+  api:
+    build: .
+    environment: *api_env
+    ports:
+      - "8000:8000"
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    volumes:
+      - uploads:/app/storage_data
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+volumes:
+  pgdata:
+  uploads:
